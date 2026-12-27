@@ -1,0 +1,16 @@
+{
+  "TtdSubscribe": {
+    "name": "TTD 搜索转存订阅",
+    "description": "通过 TgtoDrive (TTD) OpenAPI 为 MoviePilot 订阅搜索网盘资源并转存到 115/123/光鸭：支持电影与剧集（整季包/单集包、多包补齐缺集）、自动回写订阅进度并在补齐后完成订阅，可选按积分上限自动解锁 resolve 资源；提供定时同步、详情页立即同步、搜索/转存 API 与远程命令 /ttd_sync；并支持在微信（微信 ClawBot / 企业微信）等渠道直接发片名或 /ttd 片名 搜索 TTD 全部可用来源（REO/观影/插件站点），回复序号即可转存。",
+    "labels": "订阅,网盘",
+    "version": "1.1.0",
+    "icon": "clouddisk.png",
+    "author": "local",
+    "level": 1,
+    "system_version": ">=3.0.0",
+    "history": {
+      "v1.1.0": "新增微信等渠道关键词搜索：直接发片名或 /ttd 片名 调用 TTD 搜索全部可用来源（sources 留空=REO/观影/插件站点），回复候选列表后按序号转存或取消；新增配置项 chat_search / chat_channels / chat_result_count / chat_media_type / chat_timeout；自动模式排序与集数展示优化。",
+      "v1.0.0": "初始版本：订阅自动搜索 TTD 资源并转存到 115/123/光鸭；电影与剧集（整季/单集/多包补齐缺集）；回写 note/lack_episode 并完成订阅；可选自动解锁 resolve 资源（带积分上限）；定时同步、立即同步、远程命令 /ttd_sync 与手动搜索/转存 API。"
+    }
+  }
+}
