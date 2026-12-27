@@ -1,11 +1,10 @@
 """
-TTD 搜索转存订阅（MoviePilot V3 插件）。
+TTD 搜索转存（MoviePilot V3 插件）。
 
-通过 TgtoDrive (TTD) OpenAPI 为 MoviePilot 的活跃订阅检索网盘资源，并按配置的
-目标网盘（115 / 123 / 光鸭）转存；转存成功后回写订阅进度（note / lack_episode），
-补齐后调用宿主订阅链完成订阅。支持电影、剧集整季包与单集包、多包补齐缺集、
-可选的 resolve 资源自动解锁（带积分上限）。另支持在微信等 MoviePilot 渠道直接发送
-片名关键词（或 /ttd 片名）搜索 TTD，回复结果列表后按序号转存。
+通过 TgtoDrive (TTD) OpenAPI 按关键词搜索网盘资源（默认全部可用来源：REO / 观影 /
+插件影视站点，也可在配置里限定来源），把候选列表回复到微信等 MoviePilot 渠道或远程
+命令，由用户回复序号后再转存到目标网盘（115 / 123 / 光鸭）。本插件不包含订阅自动
+追更功能，只做「关键词搜索 → 选择 → 转存」。
 """
 
 from __future__ import annotations
@@ -16,32 +15,21 @@ import time
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
-from apscheduler.triggers.cron import CronTrigger
 from fastapi import Body
 
-from app.chain.media import MediaChain
-from app.chain.subscribe import SubscribeChain
-from app.db.oper.subscribe import SubscribeOper
-from app.schemas.types import EventType, MediaType, MessageType
-from app.sdk.config import settings
+from app.schemas.types import EventType, MessageType
 from app.sdk.events import Event, eventmanager
 from app.sdk.logging import logger
-from app.sdk.media import MediaInfo, MetaInfo
 from app.sdk.plugin import _PluginBase
-from app.sdk.queries import get_subscription, list_subscriptions
-from app.sdk.scheduler import add_plugin_once_job, remove_plugin_once_job
 
 from .matcher import (
     Candidate,
     as_int,
-    covered_episodes,
     effective_link_type,
     flatten_items,
     format_episodes,
     item_complete,
     item_coverage,
-    missing_episodes,
-    parse_int_list,
     parse_list,
     rank_candidates,
 )
@@ -56,18 +44,18 @@ CHAT_CANCEL_WORDS = {"取消", "取消搜索", "不存了", "算了"}
 
 
 class TtdSubscribe(_PluginBase):
-    """TTD 搜索转存订阅。"""
+    """TTD 关键词搜索转存。"""
 
-    plugin_name = "TTD 搜索转存订阅"
+    plugin_name = "TTD 搜索转存"
     plugin_desc = (
-        "通过 TgtoDrive (TTD) OpenAPI 为 MoviePilot 订阅搜索网盘资源并转存到 115/123/光鸭："
-        "支持电影与剧集（整季包/单集包、多包补齐缺集）、自动回写订阅进度并在补齐后完成订阅，"
-        "可选按积分上限自动解锁 resolve 资源；提供定时同步、详情页立即同步、搜索/转存 API、远程命令 /ttd_sync，"
-        "并支持在微信等渠道直接发片名（或 /ttd 片名）搜索 TTD、回复序号转存。"
+        "通过 TgtoDrive (TTD) OpenAPI 按关键词搜索网盘资源并转存到 115/123/光鸭："
+        "在微信等 MoviePilot 渠道直接发片名（或 /ttd 片名）即可搜索 TTD 全部可用来源"
+        "（REO/观影/插件站点），回复候选列表后按序号转存或取消；同时提供搜索/转存/历史 API。"
+        "不做订阅自动追更。"
     )
     plugin_icon = "clouddisk.png"
     plugin_color = "#7B61FF"
-    plugin_version = "1.1.0"
+    plugin_version = "2.0.0"
     plugin_author = "local"
     author_url = ""
     plugin_config_prefix = "ttdsubscribe_"
@@ -80,15 +68,8 @@ class TtdSubscribe(_PluginBase):
         "ttd_token": "",
         "provider": "115",
         "sources": "",
-        "cron": "0 */2 * * *",
-        "run_now": False,
-        "notify": True,
-        "auto_finish": True,
         "auto_unlock": False,
         "max_points": 0,
-        "max_subscribes": 20,
-        "max_transfers": 3,
-        "exclude_subscribes": "",
         "prefer_keywords": "4K,2160p,REMUX,杜比",
         "chat_search": True,
         "chat_channels": "",
@@ -100,35 +81,22 @@ class TtdSubscribe(_PluginBase):
     def __init__(self) -> None:
         super().__init__()
         self._cfg: Dict[str, Any] = dict(self.defaults)
-        self._sync_lock = threading.Lock()
-        self._running = False
-        self._stop_event = threading.Event()
         self._quota_block_until = 0.0
         self._chat_sessions: Dict[str, Dict[str, Any]] = {}
         self._chat_lock = threading.Lock()
 
     # ================================================================== 生命周期
     def init_plugin(self, config: Optional[Dict[str, Any]] = None) -> None:
-        """加载配置；如有需要则安排一次“立即运行”。"""
-        # 通知上一轮同步尽快退出，并换用新的事件对象避免影响新配置
-        self._stop_event.set()
-        self._stop_event = threading.Event()
-        try:
-            remove_plugin_once_job(self.__class__.__name__, "TtdSubscribeManualOnce")
-        except Exception as exc:  # noqa: BLE001 - 清理失败只记录
-            logger.debug(f"TTD 搜索转存订阅 清理一次性任务失败：{exc}")
-
+        """加载配置（忽略旧版本遗留的订阅相关字段）。"""
         merged: Dict[str, Any] = dict(self.defaults)
         if config:
             for key, value in config.items():
-                if value is not None:
+                if value is not None and key in merged:
                     merged[key] = value
 
-        for key in ("enabled", "run_now", "notify", "auto_finish", "auto_unlock", "chat_search"):
+        for key in ("enabled", "auto_unlock", "chat_search"):
             merged[key] = bool(merged.get(key))
         merged["max_points"] = max(0, self._safe_int(merged.get("max_points"), 0))
-        merged["max_subscribes"] = max(1, self._safe_int(merged.get("max_subscribes"), 20))
-        merged["max_transfers"] = max(1, self._safe_int(merged.get("max_transfers"), 3))
         merged["chat_result_count"] = min(10, max(1, self._safe_int(merged.get("chat_result_count"), 5)))
         merged["chat_timeout"] = min(120, max(1, self._safe_int(merged.get("chat_timeout"), 10)))
         chat_media_type = str(merged.get("chat_media_type") or "auto").strip().lower()
@@ -139,29 +107,11 @@ class TtdSubscribe(_PluginBase):
         provider = str(merged.get("provider") or "115").strip().lower()
         merged["provider"] = provider if provider in PROVIDER_LABELS else "115"
         merged["sources"] = ",".join(parse_list(merged.get("sources")))
-        merged["cron"] = str(merged.get("cron") or "0 */2 * * *").strip() or "0 */2 * * *"
-        merged["exclude_subscribes"] = ",".join(str(i) for i in parse_int_list(merged.get("exclude_subscribes")))
         merged["prefer_keywords"] = ",".join(parse_list(merged.get("prefer_keywords")))
         self._cfg = merged
-
-        if merged["run_now"]:
-            self._cfg["run_now"] = False
-            try:
-                self.update_config(self._cfg)
-            except Exception as exc:  # noqa: BLE001 - 回写失败不影响本次运行
-                logger.warning(f"TTD 搜索转存订阅 复位“立即运行”开关失败：{exc}")
-            queued = add_plugin_once_job(
-                self.__class__.__name__,
-                "TtdSubscribeManualOnce",
-                self._run_sync_job,
-                "TTD 搜索转存订阅 立即运行",
-                delay_seconds=3,
-                func_kwargs={"trigger": "立即运行"},
-            )
-            logger.info(f"TTD 搜索转存订阅 已安排立即运行：{queued}")
-
+        self._quota_block_until = 0.0
         logger.info(
-            f"TTD 搜索转存订阅 配置已加载：启用={self._cfg['enabled']}，"
+            f"TTD 搜索转存 配置已加载：启用={self._cfg['enabled']}，"
             f"TTD={self._cfg['ttd_url'] or '未配置'}，目标网盘={self._cfg['provider']}"
         )
 
@@ -170,90 +120,54 @@ class TtdSubscribe(_PluginBase):
         return bool(self._cfg.get("enabled"))
 
     def stop_service(self) -> None:
-        """停止插件时终止同步并清理一次性任务。"""
-        self._stop_event.set()
-        try:
-            remove_plugin_once_job(self.__class__.__name__, "TtdSubscribeManualOnce")
-        except Exception as exc:  # noqa: BLE001
-            logger.debug(f"TTD 搜索转存订阅 清理一次性任务失败：{exc}")
+        """停止插件时清理未完成的搜索会话。"""
+        with self._chat_lock:
+            self._chat_sessions.clear()
+
+    def get_service(self) -> List[Dict[str, Any]]:
+        """本插件不做订阅自动追更，不注册任何定时任务。"""
+        return []
 
     @staticmethod
     def get_command() -> List[Dict[str, Any]]:
-        """注册远程命令。"""
+        """注册远程命令：/ttd 片名 搜索，/ttd 序号 转存。"""
         return [
-            {
-                "cmd": "/ttd_sync",
-                "event": EventType.PluginAction,
-                "desc": "TTD 搜索转存订阅：立即同步订阅",
-                "category": "订阅",
-                "data": {"action": "ttd_sync"},
-            },
             {
                 "cmd": "/ttd",
                 "event": EventType.PluginAction,
-                "desc": "TTD 搜索：/ttd 片名 搜索资源，/ttd 序号 转存",
-                "category": "订阅",
+                "desc": "TTD 搜索：/ttd 片名 搜索资源，/ttd 序号 转存，/ttd 取消 放弃",
+                "category": "搜索",
                 "data": {"action": "ttd_chat"},
             },
         ]
 
-    def get_service(self) -> List[Dict[str, Any]]:
-        """注册定时同步服务。"""
-        if not self.get_state():
-            return []
-        cron = str(self._cfg.get("cron") or "").strip()
-        if not cron:
-            return []
-        try:
-            trigger = CronTrigger.from_crontab(cron, timezone=settings.TZ)
-        except ValueError as exc:
-            logger.warning(f"TTD 搜索转存订阅 Cron 表达式无效，已跳过定时任务：{cron}（{exc}）")
-            return []
-        return [
-            {
-                "id": "TtdSubscribeSync",
-                "name": "TTD 搜索转存订阅 · 定时同步",
-                "trigger": trigger,
-                "func": self._run_sync_job,
-                "func_kwargs": {"trigger": f"定时 {cron}"},
-            }
-        ]
-
     # ================================================================== 远程命令
     @eventmanager.register(EventType.PluginAction)
-    def remote_sync(self, event: Event) -> None:
-        """处理 ``/ttd_sync`` 与 ``/ttd 片名`` 远程命令。"""
+    def on_plugin_action(self, event: Event) -> None:
+        """处理 ``/ttd 片名`` / ``/ttd 序号`` / ``/ttd 取消`` 远程命令。"""
         event_data = getattr(event, "event_data", None) or {}
         if not isinstance(event_data, dict):
             dump = getattr(event_data, "model_dump", None)
             event_data = dump() if callable(dump) else {}
-        action = event_data.get("action")
+        if event_data.get("action") != "ttd_chat":
+            return
         channel = event_data.get("channel")
         userid = event_data.get("user")
-        if action == "ttd_sync":
-            if not self.get_state():
-                self._notify(channel, "TTD 搜索转存订阅", "插件未启用，请先在插件配置中启用。", userid)
-                return
-            started = self._start_sync_thread(trigger="远程命令")
-            text = "已开始同步订阅，完成后会通知结果。" if started else "同步任务正在运行中，请稍后再试。"
-            self._notify(channel, "TTD 搜索转存订阅", text, userid)
+        arg = str(event_data.get("arg_str") or "").strip()
+        source = event_data.get("source")
+        chat_id = event_data.get("original_chat_id") or event_data.get("chat_id")
+        if not arg:
+            self._chat_reply(
+                channel, source, userid, chat_id, "TTD 搜索",
+                "用法：/ttd 片名（如 /ttd 剑来）；搜索后回复 /ttd 序号 转存，/ttd 取消 放弃。",
+            )
             return
-        if action == "ttd_chat":
-            arg = str(event_data.get("arg_str") or "").strip()
-            source = event_data.get("source")
-            chat_id = event_data.get("original_chat_id") or event_data.get("chat_id")
-            if not arg:
-                self._chat_reply(
-                    channel, source, userid, chat_id, "TTD 搜索",
-                    "用法：/ttd 片名（如 /ttd 剑来）；搜索后回复 /ttd 序号 转存。",
-                )
-                return
-            threading.Thread(
-                target=self._handle_chat_text,
-                args=(arg, channel, source, userid, chat_id),
-                name="TtdChatSearch",
-                daemon=True,
-            ).start()
+        threading.Thread(
+            target=self._handle_chat_text,
+            args=(arg, channel, source, userid, chat_id),
+            name="TtdChatSearch",
+            daemon=True,
+        ).start()
 
     # ================================================================== 渠道关键词搜索（微信等）
     @eventmanager.register(EventType.UserMessage)
@@ -347,7 +261,7 @@ class TtdSubscribe(_PluginBase):
                 kwargs["original_chat_id"] = str(chat_id)
             self.post_message(**kwargs)
         except Exception as exc:  # noqa: BLE001
-            logger.warning(f"TTD 搜索转存订阅 发送关键词搜索回复失败：{exc}")
+            logger.warning(f"TTD 搜索转存 发送关键词搜索回复失败：{exc}")
 
     def _handle_chat_text(
         self,
@@ -525,6 +439,9 @@ class TtdSubscribe(_PluginBase):
         if not session:
             self._chat_reply(channel, source, userid, chat_id, "TTD 搜索", "搜索结果已过期，请重新发送片名搜索。")
             return
+        if time.time() < self._quota_block_until:
+            self._chat_reply(channel, source, userid, chat_id, "TTD 搜索", "TTD 接口额度受限，请稍后再试。")
+            return
         entries: List[Dict[str, Any]] = list(session.get("entries") or [])
         if index < 1 or index > len(entries):
             self._chat_reply(
@@ -568,23 +485,14 @@ class TtdSubscribe(_PluginBase):
             return
         candidate = Candidate(item=item, link_type=link_type, coverage=None, score=(), unlock_points=unlock_points)
         ok, message = self._transfer(client, candidate, provider)
-        self._append_history(
-            [
-                {
-                    "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                    "subscribe_id": 0,
-                    "title": keyword or "关键词搜索",
-                    "type": "关键词",
-                    "season": None,
-                    "episodes": "-",
-                    "resource": title[:120],
-                    "source": str(item.get("source") or ""),
-                    "provider": provider,
-                    "link_type": link_type,
-                    "status": "成功" if ok else "失败",
-                    "message": message[:200],
-                }
-            ]
+        self._record_history(
+            keyword=keyword or "关键词搜索",
+            kind="关键词",
+            item=item,
+            provider=provider,
+            link_type=link_type,
+            ok=ok,
+            message=message,
         )
         if ok:
             with self._chat_lock:
@@ -617,14 +525,7 @@ class TtdSubscribe(_PluginBase):
                 "endpoint": self.api_status,
                 "methods": ["GET"],
                 "auth": "bear",
-                "summary": "查询 TTD 搜索转存订阅状态",
-            },
-            {
-                "path": "/sync",
-                "endpoint": self.api_sync,
-                "methods": ["POST"],
-                "auth": "bear",
-                "summary": "立即同步订阅",
+                "summary": "查询 TTD 搜索转存状态",
             },
             {
                 "path": "/search",
@@ -650,7 +551,7 @@ class TtdSubscribe(_PluginBase):
         ]
 
     def api_status(self) -> Dict[str, Any]:
-        """接口：查询插件运行状态与统计。"""
+        """接口：查询插件状态与统计。"""
         stats = self._load_stats()
         return {
             "success": True,
@@ -661,29 +562,19 @@ class TtdSubscribe(_PluginBase):
                 "ttd_url": self._cfg.get("ttd_url") or "",
                 "provider": self._cfg.get("provider"),
                 "sources": parse_list(self._cfg.get("sources")),
-                "cron": self._cfg.get("cron"),
-                "auto_finish": bool(self._cfg.get("auto_finish")),
                 "auto_unlock": bool(self._cfg.get("auto_unlock")),
                 "max_points": int(self._cfg.get("max_points") or 0),
-                "running": self._running,
-                "last_run": stats.get("last_run") or {},
+                "chat_search": bool(self._cfg.get("chat_search")),
+                "chat_channels": parse_list(self._cfg.get("chat_channels")),
+                "chat_result_count": int(self._cfg.get("chat_result_count") or 5),
+                "chat_media_type": self._cfg.get("chat_media_type"),
+                "chat_timeout": int(self._cfg.get("chat_timeout") or 10),
                 "success_total": int(stats.get("success_total") or 0),
                 "fail_total": int(stats.get("fail_total") or 0),
-                "done_total": int(stats.get("done_total") or 0),
+                "last_time": stats.get("last_time") or "",
                 "history_count": len(self._load_history()),
             },
         }
-
-    def api_sync(self, payload: Optional[Dict[str, Any]] = Body(default=None)) -> Dict[str, Any]:
-        """接口：立即在后台执行一次同步。"""
-        if not self.get_state():
-            return {"success": False, "message": "插件未启用", "data": None}
-        if not (self._cfg.get("ttd_url") and self._cfg.get("ttd_token")):
-            return {"success": False, "message": "请先配置 TTD 地址与 OpenAPI 令牌", "data": None}
-        started = self._start_sync_thread(trigger="手动触发")
-        if not started:
-            return {"success": False, "message": "同步任务正在运行中，请稍后再试", "data": None}
-        return {"success": True, "message": "已开始同步订阅，完成后可在详情页查看结果", "data": {"running": True}}
 
     def api_search(self, payload: Optional[Dict[str, Any]] = Body(default=None)) -> Dict[str, Any]:
         """接口：手动搜索 TTD 资源（返回排序后的可用条目）。"""
@@ -787,23 +678,14 @@ class TtdSubscribe(_PluginBase):
             return {"success": False, "message": str(exc), "data": None}
         candidate = Candidate(item=item, link_type=link_type, coverage=None, score=(), unlock_points=unlock_points)
         ok, message = self._transfer(client, candidate, provider)
-        self._append_history(
-            [
-                {
-                    "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                    "subscribe_id": 0,
-                    "title": "手动转存",
-                    "type": "手动",
-                    "season": None,
-                    "episodes": "-",
-                    "resource": title[:120],
-                    "source": str(item.get("source") or ""),
-                    "provider": provider,
-                    "link_type": link_type,
-                    "status": "成功" if ok else "失败",
-                    "message": message[:200],
-                }
-            ]
+        self._record_history(
+            keyword="手动转存",
+            kind="手动",
+            item=item,
+            provider=provider,
+            link_type=link_type,
+            ok=ok,
+            message=message,
         )
         return {
             "success": ok,
@@ -815,345 +697,7 @@ class TtdSubscribe(_PluginBase):
         """接口：查询转存历史（新→旧）。"""
         return {"success": True, "message": "", "data": {"items": self._load_history()}}
 
-    # ================================================================== 同步主流程
-    def _run_sync_job(self, trigger: str = "定时") -> None:
-        """定时/一次性任务入口。"""
-        self._start_sync_thread(trigger=trigger)
-
-    def _start_sync_thread(self, trigger: str) -> bool:
-        """在后台线程中启动一次同步；已有任务运行时返回 False。"""
-        if not self._sync_lock.acquire(blocking=False):
-            return False
-        self._running = True
-
-        def _runner() -> None:
-            try:
-                self._do_sync(trigger)
-            except Exception as exc:  # noqa: BLE001 - 兜底避免线程静默死亡
-                logger.error(f"TTD 搜索转存订阅 同步任务异常：{exc}", exc_info=True)
-            finally:
-                self._running = False
-                self._sync_lock.release()
-
-        threading.Thread(target=_runner, name="TtdSubscribeSync", daemon=True).start()
-        return True
-
-    def _do_sync(self, trigger: str) -> None:
-        """执行一轮同步：读取订阅 → 搜索 → 转存 → 回写进度 → 通知。"""
-        stop_event = self._stop_event
-        started = datetime.now()
-        self._quota_block_until = 0.0
-        stats = self._load_stats()
-        record: Dict[str, Any] = {
-            "time": started.strftime("%Y-%m-%d %H:%M:%S"),
-            "trigger": trigger,
-            "result": "",
-            "error": "",
-        }
-        summary = {"subs": 0, "success": 0, "fail": 0, "done": 0, "skipped": 0}
-        messages: List[str] = []
-        try:
-            if not (self._cfg.get("ttd_url") and self._cfg.get("ttd_token")):
-                record["error"] = "未配置 TTD 地址或 OpenAPI 令牌"
-                logger.warning(f"TTD 搜索转存订阅：{record['error']}")
-                return
-            provider = str(self._cfg.get("provider") or "115")
-            client = TtdClient(self._cfg["ttd_url"], self._cfg["ttd_token"], timeout=30)
-
-            sources = parse_list(self._cfg.get("sources"))
-            if sources:
-                try:
-                    capabilities = client.capabilities()
-                    available = [
-                        str(entry.get("key"))
-                        for entry in (capabilities.get("resource_sources") or [])
-                        if isinstance(entry, dict) and entry.get("key")
-                    ]
-                    if available:
-                        valid = [source for source in sources if source in available]
-                        if not valid:
-                            record["error"] = (
-                                f"配置的搜索来源均不可用：{','.join(sources)}（当前可用：{','.join(available)}）"
-                            )
-                            logger.warning(f"TTD 搜索转存订阅：{record['error']}")
-                            return
-                        sources = valid
-                except TtdApiError as exc:
-                    logger.warning(f"TTD 搜索转存订阅 读取可用来源失败，按配置来源继续：{exc}")
-
-            subscriptions = self._load_subscriptions()
-            if subscriptions is None:
-                record["error"] = "读取 MoviePilot 订阅失败"
-                return
-
-            exclude_ids = set(parse_int_list(self._cfg.get("exclude_subscribes")))
-            targets = [
-                sub
-                for sub in subscriptions
-                if sub.type in (MediaType.MOVIE.value, MediaType.TV.value)
-                and (not exclude_ids or int(sub.id) not in exclude_ids)
-            ]
-            limit = int(self._cfg.get("max_subscribes") or 20)
-            targets = targets[:limit]
-
-            logger.info(
-                f"TTD 搜索转存订阅 开始同步（{trigger}）：待处理订阅 {len(targets)} 个，目标网盘 {provider}"
-            )
-            for sub in targets:
-                if stop_event.is_set():
-                    logger.info("TTD 搜索转存订阅 收到停止信号，本轮提前结束")
-                    break
-                if time.time() < self._quota_block_until:
-                    logger.warning("TTD 搜索转存订阅 接口额度受限，本轮提前结束")
-                    break
-                summary["subs"] += 1
-                try:
-                    result = self._process_subscription(client, sub, provider, sources, stop_event)
-                except Exception as exc:  # noqa: BLE001 - 单个订阅异常不影响其他订阅
-                    logger.error(f"TTD 搜索转存订阅 处理订阅《{sub.name}》(#{sub.id}) 出错：{exc}", exc_info=True)
-                    summary["fail"] += 1
-                    messages.append(f"✗ 《{sub.name}》处理异常：{exc}")
-                    continue
-                summary["success"] += int(result.get("success") or 0)
-                summary["fail"] += int(result.get("fail") or 0)
-                if result.get("done"):
-                    summary["done"] += 1
-                if result.get("skipped"):
-                    summary["skipped"] += 1
-                messages.extend(result.get("messages") or [])
-                if stop_event.is_set():
-                    break
-                time.sleep(0.3)
-
-            record["result"] = (
-                f"处理订阅 {summary['subs']} 个：转存成功 {summary['success']} 项，失败 {summary['fail']} 项，"
-                f"完成订阅 {summary['done']} 个"
-            )
-        except Exception as exc:  # noqa: BLE001
-            record["error"] = str(exc)
-            logger.error(f"TTD 搜索转存订阅 同步失败：{exc}", exc_info=True)
-        finally:
-            stats["last_run"] = record
-            stats["success_total"] = int(stats.get("success_total") or 0) + summary["success"]
-            stats["fail_total"] = int(stats.get("fail_total") or 0) + summary["fail"]
-            stats["done_total"] = int(stats.get("done_total") or 0) + summary["done"]
-            try:
-                self.save_data("stats", stats)
-            except Exception as exc:  # noqa: BLE001
-                logger.warning(f"TTD 搜索转存订阅 保存统计失败：{exc}")
-            logger.info(f"TTD 搜索转存订阅 本轮结束（{trigger}）：{record['result'] or record['error']}")
-            if self._cfg.get("notify") and (summary["success"] or summary["fail"] or record["error"]):
-                lines = []
-                if record["error"]:
-                    lines.append(f"❌ 错误：{record['error']}")
-                if record["result"]:
-                    lines.append(f"📊 {record['result']}")
-                if messages:
-                    lines.append("")
-                    lines.extend(messages[:20])
-                    if len(messages) > 20:
-                        lines.append(f"…… 另有 {len(messages) - 20} 条记录，详见插件详情页")
-                self._notify(None, f"TTD 搜索转存订阅（{trigger}）", "\n".join(lines), None)
-
-    def _process_subscription(
-        self,
-        client: TtdClient,
-        sub: Any,
-        provider: str,
-        sources: List[str],
-        stop_event: threading.Event,
-    ) -> Dict[str, Any]:
-        """处理单个订阅，返回统计与消息。"""
-        result: Dict[str, Any] = {"success": 0, "fail": 0, "done": False, "skipped": False, "messages": []}
-        sid = int(sub.id)
-        name = str(sub.name or "")
-        is_tv = sub.type == MediaType.TV.value
-        mtype = MediaType.TV if is_tv else MediaType.MOVIE
-        season = int(sub.season or 1) if is_tv else None
-        start_ep = int(sub.start_episode or 1)
-        total_ep = int(sub.total_episode or 0)
-        note = list(sub.note or [])
-
-        if is_tv:
-            missing, known_total = missing_episodes(note, start_ep, total_ep)
-            if known_total and not missing:
-                logger.info(f"TTD 搜索转存订阅 《{name}》 第 {season} 季无缺失集，尝试完成订阅")
-                if self._cfg.get("auto_finish"):
-                    result["done"] = self._finish_subscription(sub, None, None)
-                result["skipped"] = True
-                return result
-        else:
-            missing, known_total = [], True
-
-        meta, mediainfo = self._recognize(sub, mtype)
-        title = (getattr(mediainfo, "title", None) if mediainfo else None) or name
-        year = str((getattr(mediainfo, "year", None) if mediainfo else None) or sub.year or "")
-        tmdb_id = as_int(getattr(mediainfo, "tmdb_id", None)) if mediainfo else None
-        aliases = self._aliases(mediainfo, title)
-
-        try:
-            data = client.search(
-                title=title,
-                media_type="tv" if is_tv else "movie",
-                year=year or None,
-                season=season,
-                tmdb_id=tmdb_id,
-                aliases=aliases or None,
-                provider=provider,
-                sources=sources or None,
-            )
-        except TtdApiError as exc:
-            self._handle_api_error(exc)
-            logger.warning(f"TTD 搜索转存订阅 《{name}》 搜索失败：{exc}")
-            result["fail"] += 1
-            result["messages"].append(f"✗ 《{name}》搜索失败：{exc}")
-            return result
-
-        for error in data.get("errors") or []:
-            if isinstance(error, dict):
-                logger.warning(
-                    f"TTD 搜索转存订阅 《{name}》 来源 {error.get('source') or '-'} 检索异常："
-                    f"{error.get('error') or '-'}（{error.get('code') or '-'}）"
-                )
-
-        items = flatten_items(data)
-        if not items:
-            logger.info(f"TTD 搜索转存订阅 《{name}》 未搜索到资源")
-            result["skipped"] = True
-            return result
-
-        candidates = rank_candidates(
-            items,
-            provider=provider,
-            media_type="tv" if is_tv else "movie",
-            missing=missing if is_tv else None,
-            total_episode=total_ep or None,
-            season=season,
-            prefer_keywords=parse_list(self._cfg.get("prefer_keywords")),
-            allow_unlock=bool(self._cfg.get("auto_unlock")),
-            max_points=int(self._cfg.get("max_points") or 0),
-        )
-        if not candidates:
-            logger.info(
-                f"TTD 搜索转存订阅 《{name}》 共 {len(items)} 条结果，但无匹配目标网盘/集数/积分上限的可用资源"
-            )
-            result["skipped"] = True
-            return result
-
-        max_transfers = max(1, int(self._cfg.get("max_transfers") or 3))
-        if not is_tv:
-            return self._transfer_movie(client, sub, meta, mediainfo, candidates, provider, max_transfers, result)
-        return self._transfer_tv(
-            client,
-            sub,
-            meta,
-            mediainfo,
-            candidates,
-            provider,
-            season,
-            start_ep,
-            total_ep,
-            missing,
-            known_total,
-            max_transfers,
-            stop_event,
-            result,
-        )
-
-    def _transfer_movie(
-        self,
-        client: TtdClient,
-        sub: Any,
-        meta: MetaInfo,
-        mediainfo: Optional[MediaInfo],
-        candidates: List[Candidate],
-        provider: str,
-        max_transfers: int,
-        result: Dict[str, Any],
-    ) -> Dict[str, Any]:
-        """电影订阅：按排序依次尝试，直到有一条转存成功。"""
-        for candidate in candidates[:max_transfers]:
-            if time.time() < self._quota_block_until or self._stop_event.is_set():
-                break
-            ok, message = self._transfer(client, candidate, provider)
-            self._record_history(sub, False, None, [1], candidate, provider, ok, message)
-            if not ok:
-                result["fail"] += 1
-                result["messages"].append(f"✗ 《{sub.name}》转存失败：{message}")
-                continue
-            result["success"] += 1
-            result["messages"].append(self._success_line(sub.name, None, [1], candidate, provider, message))
-            if self._cfg.get("auto_finish"):
-                result["done"] = self._apply_progress(
-                    sub, mediainfo, meta, [1], movie=True, total_ep=0, start_ep=1, known_total=True
-                )
-            return result
-        return result
-
-    def _transfer_tv(
-        self,
-        client: TtdClient,
-        sub: Any,
-        meta: MetaInfo,
-        mediainfo: Optional[MediaInfo],
-        candidates: List[Candidate],
-        provider: str,
-        season: int,
-        start_ep: int,
-        total_ep: int,
-        missing: List[int],
-        known_total: bool,
-        max_transfers: int,
-        stop_event: threading.Event,
-        result: Dict[str, Any],
-    ) -> Dict[str, Any]:
-        """剧集订阅：贪心选择能补齐缺集的候选，最多成功转存 max_transfers 个包。"""
-        remaining = set(missing) if known_total else None
-        transferred: set[int] = set()
-        attempts = 0
-        max_attempts = max_transfers * 2
-        for candidate in candidates:
-            if stop_event.is_set() or time.time() < self._quota_block_until:
-                break
-            if attempts >= max_attempts or result["success"] >= max_transfers:
-                break
-            covered = covered_episodes(candidate, missing if known_total else None, start_ep, total_ep)
-            if covered and known_total and total_ep >= start_ep:
-                covered = {ep for ep in covered if start_ep <= ep <= total_ep}
-            if remaining is not None:
-                fresh = (covered or set()) & remaining
-                if not fresh:
-                    continue
-            attempts += 1
-            ok, message = self._transfer(client, candidate, provider)
-            mark = sorted(covered) if covered else []
-            self._record_history(sub, True, season, mark, candidate, provider, ok, message)
-            if not ok:
-                result["fail"] += 1
-                result["messages"].append(f"✗ 《{sub.name}》第 {season} 季转存失败：{message}")
-                continue
-            result["success"] += 1
-            result["messages"].append(self._success_line(sub.name, season, mark, candidate, provider, message))
-            if covered:
-                transferred |= covered
-            if remaining is not None and covered:
-                remaining -= covered
-                if not remaining:
-                    break
-        if transferred and self._cfg.get("auto_finish"):
-            result["done"] = self._apply_progress(
-                sub,
-                mediainfo,
-                meta,
-                sorted(transferred),
-                movie=False,
-                total_ep=total_ep,
-                start_ep=start_ep,
-                known_total=known_total,
-            )
-        return result
-
-    # ================================================================== 转存与进度
+    # ================================================================== 转存
     def _transfer(self, client: TtdClient, candidate: Candidate, provider: str) -> Tuple[bool, str]:
         """调用 TTD 转存/离线接口，返回 (是否成功, 说明)。"""
         item = candidate.item
@@ -1191,159 +735,7 @@ class TtdSubscribe(_PluginBase):
             parts.append("已复用")
         return True, "，".join(parts) or "已提交"
 
-    def _apply_progress(
-        self,
-        sub: Any,
-        mediainfo: Optional[MediaInfo],
-        meta: Optional[MetaInfo],
-        episodes: List[int],
-        *,
-        movie: bool,
-        total_ep: int,
-        start_ep: int,
-        known_total: bool,
-    ) -> bool:
-        """回写订阅进度（note / lack_episode），补齐后完成订阅；返回是否完成。"""
-        sid = int(sub.id)
-        current_note = sorted({n for n in (as_int(x) for x in (sub.note or [])) if n is not None and n > 0})
-        new_episodes = {int(e) for e in episodes if int(e) > 0}
-        new_note = sorted(set(current_note) | new_episodes)
-        current_lack = int(sub.lack_episode or 0)
-        finishable = False
-        if movie:
-            new_lack = 0
-            finishable = True
-        elif known_total and total_ep >= start_ep and total_ep > 0:
-            expected = set(range(start_ep, total_ep + 1))
-            new_lack = len(expected - set(new_note))
-            finishable = True
-        else:
-            new_lack = max(0, current_lack - len(new_episodes))
-        update: Dict[str, Any] = {}
-        if new_note != current_note:
-            update["note"] = new_note
-        if new_lack != current_lack:
-            update["lack_episode"] = new_lack
-        if update:
-            try:
-                SubscribeOper().update(sid, update)
-                logger.info(f"TTD 搜索转存订阅 已更新订阅《{sub.name}》(#{sid}) 进度：{update}")
-            except Exception as exc:  # noqa: BLE001
-                logger.error(f"TTD 搜索转存订阅 更新订阅《{sub.name}》(#{sid}) 进度失败：{exc}")
-                return False
-        if finishable and new_lack == 0:
-            return self._finish_subscription(sub, mediainfo, meta)
-        return False
-
-    def _finish_subscription(
-        self,
-        sub: Any,
-        mediainfo: Optional[MediaInfo],
-        meta: Optional[MetaInfo],
-    ) -> bool:
-        """调用宿主订阅链将订阅移入历史。"""
-        sid = int(sub.id)
-        try:
-            snapshot = get_subscription(sid)
-            if snapshot is None:
-                logger.warning(f"TTD 搜索转存订阅 完成订阅失败：订阅 #{sid} 已不存在")
-                return False
-            if snapshot.state == "P":
-                logger.info(f"TTD 搜索转存订阅 订阅《{sub.name}》处于待定状态，跳过完成")
-                return False
-            if meta is None:
-                meta = MetaInfo(title=str(snapshot.name or ""))
-                meta.year = snapshot.year
-                meta.type = MediaType(snapshot.type) if snapshot.type else None
-                if snapshot.type == MediaType.TV.value:
-                    meta.begin_season = int(snapshot.season or 1)
-            if mediainfo is None:
-                mediainfo = MediaInfo(
-                    title=snapshot.name,
-                    year=snapshot.year,
-                    type=MediaType(snapshot.type) if snapshot.type else None,
-                    media_source=snapshot.media_source,
-                    media_id=snapshot.media_id,
-                )
-            SubscribeChain().finish_subscribe_or_not(
-                subscribe=snapshot,
-                meta=meta,
-                mediainfo=mediainfo,
-                lefts={},
-                force=True,
-            )
-            logger.info(f"TTD 搜索转存订阅 《{snapshot.name}》(#{sid}) 已补齐并完成订阅")
-            return True
-        except Exception as exc:  # noqa: BLE001
-            logger.error(f"TTD 搜索转存订阅 完成订阅《{sub.name}》(#{sid}) 失败：{exc}", exc_info=True)
-            return False
-
-    # ================================================================== 宿主数据访问
-    @staticmethod
-    def _load_subscriptions() -> Optional[List[Any]]:
-        """读取活跃订阅（新建/订阅中）快照列表。"""
-        try:
-            page = list_subscriptions(
-                filters={"states": ("N", "R")},
-                page={"page": 1, "count": 200},
-            )
-            items = list(getattr(page, "items", None) or [])
-            return items
-        except Exception as exc:  # noqa: BLE001
-            logger.error(f"TTD 搜索转存订阅 读取订阅列表失败：{exc}", exc_info=True)
-            return None
-
-    @staticmethod
-    def _recognize(sub: Any, mtype: MediaType) -> Tuple[MetaInfo, Optional[MediaInfo]]:
-        """识别订阅对应的媒体信息；失败时返回基础 MetaInfo 与 None。"""
-        meta = MetaInfo(title=str(sub.name or ""))
-        meta.year = sub.year
-        meta.type = mtype
-        if mtype == MediaType.TV:
-            meta.begin_season = int(sub.season or 1)
-        mediainfo: Optional[MediaInfo] = None
-        try:
-            chain = MediaChain()
-            media_source = getattr(sub, "media_source", None)
-            media_id = getattr(sub, "media_id", None)
-            if media_source and media_id:
-                try:
-                    mediainfo = chain.recognize_media(
-                        meta=meta,
-                        mtype=mtype,
-                        media_source=media_source,
-                        media_id=str(media_id),
-                        cache=True,
-                    )
-                except Exception as exc:  # noqa: BLE001 - 按来源识别失败时回退通用识别
-                    logger.debug(f"TTD 搜索转存订阅 按订阅来源识别《{sub.name}》失败：{exc}")
-            if not mediainfo:
-                mediainfo = chain.recognize_media(meta=meta, mtype=mtype, cache=True)
-        except Exception as exc:  # noqa: BLE001
-            logger.warning(f"TTD 搜索转存订阅 识别媒体信息《{sub.name}》失败：{exc}")
-        return meta, mediainfo
-
-    @staticmethod
-    def _aliases(mediainfo: Optional[MediaInfo], title: str) -> List[str]:
-        """收集作品别名（最多 10 个，不含主标题）。"""
-        if not mediainfo:
-            return []
-        names: List[str] = []
-        for attr in ("title", "en_title", "original_title", "hk_title", "tw_title", "sg_title"):
-            value = getattr(mediainfo, attr, None)
-            if value:
-                names.append(str(value))
-        for value in getattr(mediainfo, "names", None) or []:
-            if isinstance(value, str):
-                names.append(value)
-        result: List[str] = []
-        for value in names:
-            text = value.strip()
-            if text and text != title and text not in result:
-                result.append(text)
-        return result[:10]
-
-    # ================================================================== 历史/统计/通知
+    # ================================================================== 历史/统计
     def _load_history(self) -> List[Dict[str, Any]]:
         history = self.get_data("history")
         return history if isinstance(history, list) else []
@@ -1355,7 +747,7 @@ class TtdSubscribe(_PluginBase):
         try:
             self.save_data("history", history[:HISTORY_LIMIT])
         except Exception as exc:  # noqa: BLE001
-            logger.warning(f"TTD 搜索转存订阅 保存历史失败：{exc}")
+            logger.warning(f"TTD 搜索转存 保存历史失败：{exc}")
 
     def _load_stats(self) -> Dict[str, Any]:
         stats = self.get_data("stats")
@@ -1363,68 +755,40 @@ class TtdSubscribe(_PluginBase):
 
     def _record_history(
         self,
-        sub: Any,
-        is_tv: bool,
-        season: Optional[int],
-        episodes: List[int],
-        candidate: Candidate,
+        *,
+        keyword: str,
+        kind: str,
+        item: Dict[str, Any],
         provider: str,
+        link_type: str,
         ok: bool,
         message: str,
     ) -> None:
-        item = candidate.item
+        """写入一条转存历史并累加成功/失败计数。"""
+        now = datetime.now()
         self._append_history(
             [
                 {
-                    "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                    "subscribe_id": int(sub.id),
-                    "title": str(sub.name or ""),
-                    "type": "剧集" if is_tv else "电影",
-                    "season": season if is_tv else None,
-                    "episodes": format_episodes(episodes) if is_tv and episodes else ("正片" if not is_tv else "-"),
+                    "time": now.strftime("%Y-%m-%d %H:%M:%S"),
+                    "keyword": keyword,
+                    "type": kind,
                     "resource": str(item.get("title") or "")[:120],
                     "source": str(item.get("source") or ""),
                     "provider": provider,
-                    "link_type": candidate.link_type,
+                    "link_type": link_type,
                     "status": "成功" if ok else "失败",
                     "message": (message or "")[:200],
                 }
             ]
         )
-
-    @staticmethod
-    def _success_line(
-        name: str,
-        season: Optional[int],
-        episodes: List[int],
-        candidate: Candidate,
-        provider: str,
-        message: str,
-    ) -> str:
-        season_text = f" 第 {season} 季" if season else ""
-        episode_text = f" {format_episodes(episodes)}" if season and episodes else ""
-        label = PROVIDER_LABELS.get(provider, provider)
-        return (
-            f"✓ 《{name}》{season_text}{episode_text} ← {str(candidate.item.get('title') or '')[:60]}"
-            f"（{candidate.item.get('source') or '-'} → {label}）{message}"
-        )
-
-    def _notify(
-        self,
-        channel: Any,
-        title: str,
-        text: str,
-        userid: Any,
-    ) -> None:
+        stats = self._load_stats()
+        stats["success_total"] = int(stats.get("success_total") or 0) + (1 if ok else 0)
+        stats["fail_total"] = int(stats.get("fail_total") or 0) + (0 if ok else 1)
+        stats["last_time"] = now.strftime("%Y-%m-%d %H:%M:%S")
         try:
-            kwargs: Dict[str, Any] = {"mtype": MessageType.Plugin, "title": title, "text": text}
-            if channel is not None:
-                kwargs["channel"] = channel
-            if userid is not None:
-                kwargs["userid"] = userid
-            self.post_message(**kwargs)
+            self.save_data("stats", stats)
         except Exception as exc:  # noqa: BLE001
-            logger.warning(f"TTD 搜索转存订阅 发送通知失败：{exc}")
+            logger.warning(f"TTD 搜索转存 保存统计失败：{exc}")
 
     # ================================================================== 工具
     @staticmethod
@@ -1440,11 +804,11 @@ class TtdSubscribe(_PluginBase):
         return TtdClient(url, token, timeout=30)
 
     def _handle_api_error(self, error: TtdApiError) -> None:
-        """遇到 429 额度限制时记录冷却截止时间，避免本轮继续触发。"""
+        """遇到 429 额度限制时记录冷却截止时间，避免短时间内继续触发。"""
         if error.status == 429 and error.retry_after:
             wait = max(1, min(int(error.retry_after), 3600))
             self._quota_block_until = time.time() + wait
-            logger.warning(f"TTD 搜索转存订阅 触发额度限制，暂停 {wait} 秒")
+            logger.warning(f"TTD 搜索转存 触发额度限制，暂停 {wait} 秒")
 
     # ================================================================== 配置表单
     def get_form(self) -> Tuple[List[dict], Dict[str, Any]]:
@@ -1465,16 +829,16 @@ class TtdSubscribe(_PluginBase):
         content = [
             row(
                 field("VSwitch", "enabled", "启用插件", color="primary"),
-                field("VSwitch", "run_now", "保存后立即运行一次", color="primary"),
-                field("VSwitch", "notify", "发送同步结果通知", color="primary"),
+                field("VSwitch", "chat_search", "启用渠道关键词搜索（收到纯文本自动搜索 TTD）", color="primary"),
             ),
             {
                 "component": "VAlert",
                 "props": {"type": "info", "variant": "tonal"},
                 "text": (
-                    "工作流程：MoviePilot 订阅（新建/订阅中，电影或电视剧）→ 本插件按 Cron 调用 TTD 搜索资源 → "
-                    "按集数覆盖、画质偏好与链接类型排序 → 转存到配置的目标网盘 → 回写订阅已下载集数 → "
-                    "缺集补齐后自动完成订阅。TTD 端需已登录对应网盘并在「影视发现 → 基础配置」选好该网盘的保存目录。"
+                    "工作流程：在微信等已接入 MoviePilot 的渠道发片名（如「剑来」）或发 /ttd 剑来 → "
+                    "插件调用 TTD 搜索资源（来源留空=全部可用来源）→ 回复前 N 条候选 → "
+                    "回复序号（如 1）转存到目标网盘，回复「取消」放弃。"
+                    "本插件不做订阅自动追更，转存只进入 TTD 的网盘保存目录，不下载本地文件。"
                 ),
             },
             row(
@@ -1494,32 +858,13 @@ class TtdSubscribe(_PluginBase):
             ),
             row(
                 field("VTextField", "sources", "搜索来源（逗号分隔 key，留空=全部可用，如 re0,guanying）"),
-                field("VTextField", "cron", "定时同步 Cron（默认 0 */2 * * *，每 2 小时一次）"),
+                field("VTextField", "prefer_keywords", "画质偏好关键词（逗号分隔，排序加权，如 4K,2160p,REMUX,杜比）"),
             ),
             row(
-                field("VSwitch", "auto_finish", "转存成功后回写进度并完成订阅", color="primary"),
-                field("VSwitch", "auto_unlock", "允许自动解锁 resolve 资源（消耗积分）", color="primary"),
+                field("VSwitch", "auto_unlock", "允许解锁 resolve 资源（消耗积分，仅在微信/命令选序号时生效）", color="primary"),
                 field("VTextField", "max_points", "单次解锁积分上限（auto_unlock 开启时生效）", type="number"),
             ),
             row(
-                field("VTextField", "max_subscribes", "每轮最多处理订阅数（默认 20）", type="number"),
-                field("VTextField", "max_transfers", "单个订阅每轮最多成功转存包数（默认 3）", type="number"),
-                field("VTextField", "exclude_subscribes", "排除的订阅 ID（逗号分隔）"),
-            ),
-            row(
-                field("VTextField", "prefer_keywords", "画质偏好关键词（逗号分隔，排序加权，如 4K,2160p,REMUX,杜比）"),
-            ),
-            {
-                "component": "VAlert",
-                "props": {"type": "info", "variant": "tonal"},
-                "text": (
-                    "渠道关键词搜索：在微信等已接入 MoviePilot 的渠道直接发送片名（如「剑来」），或发送命令 /ttd 剑来，"
-                    "插件会搜索 TTD 并回复前 N 条结果；再回复序号（如 1）即转存到上面的目标网盘，回复「取消」放弃。"
-                    "若开启了全局 AI 助手，纯文本可能先被 AI 接管，此时请用 /ttd 剑来。"
-                ),
-            },
-            row(
-                field("VSwitch", "chat_search", "启用渠道关键词搜索（收到纯文本自动搜索 TTD）", color="primary"),
                 field("VTextField", "chat_channels", "允许触发的渠道（逗号分隔，留空=除网页外全部，如 微信,微信ClawBot）"),
                 field("VTextField", "chat_result_count", "回复结果条数（1-10，默认 5）", type="number"),
             ),
@@ -1541,11 +886,9 @@ class TtdSubscribe(_PluginBase):
                 "component": "VAlert",
                 "props": {"type": "warning", "variant": "tonal"},
                 "text": (
-                    "说明：① 只处理状态为「新建/订阅中」的电影、电视剧订阅，音乐与暂停/待定订阅会跳过；"
-                    "② 剧集按订阅的缺失集计算，整季包优先，其次单集/区间包，可用多个包补齐；"
-                    "③ resolve 资源会消耗 TTD 来源积分，默认关闭自动解锁；开启后仅解锁「积分已知且不超过上限」的资源；"
-                    "④ 插件只负责转存与订阅进度，不下载本地文件；若同一订阅仍被 MP 站点搜索下载，请在订阅中移除站点或暂停系统搜索；"
-                    "⑤ 关键词搜索默认对纯文本生效，若全局 AI 助手会接管普通消息，请改用 /ttd 片名 触发。"
+                    "说明：① resolve 资源会消耗 TTD 来源积分，默认关闭解锁；开启后仅解锁「积分已知且不超过上限」的资源；"
+                    "② 插件只负责转存到网盘，不下载本地文件；③ 关键词搜索默认对纯文本生效，"
+                    "若全局 AI 助手会接管普通消息，请改用 /ttd 片名 触发。"
                 ),
             },
         ]
@@ -1556,9 +899,7 @@ class TtdSubscribe(_PluginBase):
     def _table(headers: List[str], rows: List[List[str]]) -> Dict[str, Any]:
         head = {
             "component": "thead",
-            "content": [
-                {"component": "tr", "content": [{"component": "th", "text": header} for header in headers]}
-            ],
+            "content": [{"component": "tr", "content": [{"component": "th", "text": header} for header in headers]}],
         }
         body_rows = [
             {
@@ -1573,58 +914,38 @@ class TtdSubscribe(_PluginBase):
             "content": [head, {"component": "tbody", "content": body_rows}],
         }
 
-    def _api_event(self, endpoint: str) -> Dict[str, Any]:
-        """生成宿主页面按钮可识别的 API 点击事件。"""
-        return {
-            "click": {
-                "api": f"plugin/{self.__class__.__name__}/{endpoint}",
-                "method": "post",
-                "params": {},
-            }
-        }
-
     def get_page(self) -> Optional[List[dict]]:
-        """构建插件详情页：状态摘要、立即同步按钮、转存历史与使用说明。"""
+        """构建插件详情页：状态摘要、转存历史与使用说明。"""
         stats = self._load_stats()
-        last_run = stats.get("last_run") or {}
         provider = str(self._cfg.get("provider") or "115")
         configured = bool(self._cfg.get("ttd_url") and self._cfg.get("ttd_token"))
         status_text = "已启用" if self.get_state() else "未启用"
-        running_text = "同步中…" if self._running else "空闲"
         sources_text = self._cfg.get("sources") or "全部可用来源"
         unlock_text = (
             f"开启（单次上限 {int(self._cfg.get('max_points') or 0)} 积分）"
             if self._cfg.get("auto_unlock")
             else "关闭"
         )
-        summary = (
-            f"状态：{status_text}｜{running_text}｜TTD：{self._cfg.get('ttd_url') or '未配置'}"
-            f"{'' if configured else '（未配置令牌）'}｜目标网盘：{PROVIDER_LABELS.get(provider, provider)}｜"
-            f"搜索来源：{sources_text}｜自动完成订阅：{'开启' if self._cfg.get('auto_finish') else '关闭'}｜"
-            f"自动解锁：{unlock_text}"
-        )
-        last_text = "暂无运行记录"
-        if last_run:
-            last_text = (
-                f"{last_run.get('time') or '-'}（{last_run.get('trigger') or '-'}）："
-                f"{last_run.get('result') or last_run.get('error') or '-'}"
-            )
         chat_text = "开启" if self._cfg.get("chat_search") else "关闭"
+        summary = (
+            f"状态：{status_text}｜TTD：{self._cfg.get('ttd_url') or '未配置'}"
+            f"{'' if configured else '（未配置令牌）'}｜目标网盘：{PROVIDER_LABELS.get(provider, provider)}｜"
+            f"搜索来源：{sources_text}｜关键词搜索：{chat_text}｜自动解锁：{unlock_text}"
+        )
+        last_time = stats.get("last_time") or "-"
         summary2 = (
-            f"累计转存成功 {int(stats.get('success_total') or 0)} 项，失败 {int(stats.get('fail_total') or 0)} 项，"
-            f"完成订阅 {int(stats.get('done_total') or 0)} 个｜关键词搜索：{chat_text}｜上次运行：{last_text}"
+            f"累计转存成功 {int(stats.get('success_total') or 0)} 项，失败 {int(stats.get('fail_total') or 0)} 项"
+            f"｜最近转存：{last_time}｜微信发片名或 /ttd 片名 即可搜索，回复序号转存。"
         )
 
         history = self._load_history()
         rows: List[List[str]] = []
         for entry in history[:DISPLAY_HISTORY_ROWS]:
-            season_text = f"S{entry.get('season')}" if entry.get("season") else "-"
             rows.append(
                 [
                     str(entry.get("time") or "-"),
-                    str(entry.get("title") or "-"),
-                    f"{entry.get('type') or '-'} {season_text}".strip(),
-                    str(entry.get("episodes") or "-"),
+                    str(entry.get("keyword") or entry.get("title") or "-"),
+                    str(entry.get("type") or "-"),
                     str(entry.get("resource") or "-")[:40],
                     f"{entry.get('source') or '-'} → {PROVIDER_LABELS.get(str(entry.get('provider') or ''), entry.get('provider') or '-')}",
                     str(entry.get("status") or "-"),
@@ -1632,34 +953,11 @@ class TtdSubscribe(_PluginBase):
                 ]
             )
         if not rows:
-            rows = [["-", "-", "-", "-", "-", "-", "-", "暂无转存记录"]]
+            rows = [["-", "-", "-", "-", "-", "-", "暂无转存记录"]]
 
-        actions = {
-            "component": "VRow",
-            "content": [
-                {
-                    "component": "VCol",
-                    "props": {"cols": 12, "md": 4},
-                    "content": [
-                        {
-                            "component": "VBtn",
-                            "props": {
-                                "color": "primary",
-                                "variant": "tonal",
-                                "block": True,
-                                "prepend-icon": "mdi-sync",
-                            },
-                            "text": "立即同步订阅",
-                            "events": self._api_event("sync"),
-                        }
-                    ],
-                }
-            ],
-        }
         return [
             {"component": "VAlert", "props": {"type": "info", "variant": "tonal"}, "text": summary},
             {"component": "VAlert", "props": {"type": "info", "variant": "tonal"}, "text": summary2},
-            actions,
             {"component": "VAlert", "props": {"type": "info", "variant": "tonal"}, "text": (
                 f"最近转存记录（共 {len(history)} 条，最多保留 {HISTORY_LIMIT} 条，显示最近 {DISPLAY_HISTORY_ROWS} 条）"
             )},
@@ -1671,7 +969,7 @@ class TtdSubscribe(_PluginBase):
                         "props": {"cols": 12},
                         "content": [
                             self._table(
-                                ["时间", "订阅", "类型", "集数", "资源", "来源 → 网盘", "结果", "说明"],
+                                ["时间", "关键词", "方式", "资源", "来源 → 网盘", "结果", "说明"],
                                 rows,
                             )
                         ],

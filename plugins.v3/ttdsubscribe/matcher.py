@@ -68,16 +68,6 @@ def parse_list(value: Any) -> list[str]:
     return result
 
 
-def parse_int_list(value: Any) -> list[int]:
-    """解析逗号分隔的整数列表，忽略非法项。"""
-    result: list[int] = []
-    for text in parse_list(value):
-        number = as_int(text)
-        if number is not None and number > 0 and number not in result:
-            result.append(number)
-    return result
-
-
 def parse_size(value: Any) -> int:
     """把 ``12.5 GB`` 之类的体积文本换算为字节数，无法解析时返回 0。"""
     if value is None or isinstance(value, bool):
@@ -198,36 +188,6 @@ def item_coverage(item: dict[str, Any], total_episode: Optional[int] = None) -> 
     return None
 
 
-def expected_episodes(start_episode: Optional[int], total_episode: Optional[int]) -> set[int]:
-    """根据起始集与总集数计算应下载的集号集合；总集数未知时返回空集合。"""
-    start = as_int(start_episode) or 1
-    total = as_int(total_episode) or 0
-    if total >= start and total > 0:
-        return set(range(start, total + 1))
-    return set()
-
-
-def missing_episodes(
-    note: Any,
-    start_episode: Optional[int],
-    total_episode: Optional[int],
-) -> tuple[list[int], bool]:
-    """
-    计算订阅缺失的集号。
-
-    :return: (缺失集号列表, 总集数是否已知)
-    """
-    downloaded: set[int] = set()
-    for entry in note or []:
-        number = as_int(entry)
-        if number is not None and number > 0:
-            downloaded.add(number)
-    expected = expected_episodes(start_episode, total_episode)
-    if not expected:
-        return [], False
-    return sorted(expected - downloaded), True
-
-
 def format_episodes(episodes: Iterable[int]) -> str:
     """把集号集合压缩为 ``E01-E03,E05`` 形式。"""
     numbers = sorted({n for n in (as_int(e) for e in episodes) if n is not None and n > 0})
@@ -276,8 +236,6 @@ def rank_candidates(
     *,
     provider: str,
     media_type: str = "movie",
-    missing: Optional[Iterable[int]] = None,
-    total_episode: Optional[int] = None,
     season: Optional[int] = None,
     prefer_keywords: Optional[Iterable[str]] = None,
     allow_unlock: bool = False,
@@ -286,13 +244,11 @@ def rank_candidates(
     """
     过滤并按优先级排序候选资源。
 
-    排序权重（从高到低）：可覆盖的缺集数量 → 剧集整季完结 → 画质偏好命中数 →
+    排序权重（从高到低）：剧集可覆盖集数 → 剧集整季完结 → 画质偏好命中数 →
     链接类型（直存分享 > 磁力/ED2K > 需解锁 resolve）→ 解锁积分少 → 体积大。
     """
     provider = (provider or "").strip().lower()
     is_tv = str(media_type or "").lower() == "tv"
-    missing_set = {n for n in (as_int(m) for m in (missing or [])) if n is not None and n > 0}
-    missing_known = bool(missing_set)
     keywords = [k.strip().lower() for k in (prefer_keywords or []) if k and k.strip()]
     link_rank = {SHARE: 3, MAGNET: 2, ED2K: 2, RESOLVE: 1}
 
@@ -330,29 +286,18 @@ def rank_candidates(
                 continue
 
         coverage: Optional[set[int]] = None
-        covered_missing = 0
+        covered = 0
         complete = item_complete(item)
         if is_tv:
-            coverage = item_coverage(item, total_episode)
-            if missing_known:
-                if coverage is not None:
-                    covered = coverage & missing_set
-                    if not covered:
-                        continue
-                    covered_missing = len(covered)
-                elif complete:
-                    covered_missing = len(missing_set)
-                else:
-                    continue
-            else:
-                if coverage is None and not complete:
-                    continue
-                covered_missing = len(coverage) if coverage else 1
+            coverage = item_coverage(item)
+            if coverage is None and not complete:
+                continue
+            covered = len(coverage) if coverage else 1
 
         title_text = str(item.get("title") or "").lower()
         prefer_hits = sum(1 for keyword in keywords if keyword in title_text)
         score = (
-            covered_missing,
+            covered,
             # 完结加权只对剧集有意义；关键词自动搜索会混入电影与剧集结果，
             # 此时不应让剧集的「完结」压过电影的画质偏好命中
             1 if (complete and is_tv) else 0,
@@ -372,26 +317,3 @@ def rank_candidates(
         )
     result.sort(key=lambda candidate: candidate.score, reverse=True)
     return result
-
-
-def covered_episodes(
-    candidate: Candidate,
-    missing: Optional[Iterable[int]] = None,
-    start_episode: Optional[int] = None,
-    total_episode: Optional[int] = None,
-) -> Optional[set[int]]:
-    """
-    计算候选转存成功后应标记为已下载的集号。
-
-    整季完结但集数未知时：优先覆盖全部缺集，其次覆盖全部应下载集。
-    """
-    if candidate.coverage is not None:
-        return set(candidate.coverage)
-    if item_complete(candidate.item):
-        missing_set = {n for n in (as_int(m) for m in (missing or [])) if n is not None and n > 0}
-        if missing_set:
-            return missing_set
-        expected = expected_episodes(start_episode, total_episode)
-        if expected:
-            return expected
-    return None

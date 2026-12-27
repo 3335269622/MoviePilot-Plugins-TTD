@@ -2,7 +2,7 @@
 
 MoviePilot V3 第三方插件仓库，当前包含：
 
-- [TTD 搜索转存订阅](plugins.v3/ttdsubscribe/README.md)：通过 TgtoDrive (TTD) OpenAPI 为 MoviePilot 订阅搜索网盘资源并转存到 115 / 123 / 光鸭，自动回写订阅进度并完成订阅；也支持在微信（微信 ClawBot / 企业微信）里发片名或 `/ttd 片名` 搜索 TTD 全部可用来源（REO / 观影 / 插件站点），回复序号转存。
+- [TTD 搜索转存](plugins.v3/ttdsubscribe/README.md)：通过 TgtoDrive (TTD) OpenAPI 按关键词搜索网盘资源并转存到 115 / 123 / 光鸭。在微信（微信 ClawBot / 企业微信）里发片名或 `/ttd 片名` 搜索 TTD 全部可用来源（REO / 观影 / 插件站点），回复序号转存；不做订阅自动追更。
 
 ## 使用
 
@@ -13,7 +13,7 @@ MoviePilot V3 第三方插件仓库，当前包含：
    你的GitHub账号/MoviePilot-Plugins-TTD
    ```
 
-3. 刷新插件市场，安装「TTD 搜索转存订阅」，按插件 README 配置 TTD 地址与 OpenAPI 令牌。
+3. 刷新插件市场，安装「TTD 搜索转存」，按插件 README 配置 TTD 地址与 OpenAPI 令牌。
 
 ## 目录结构
 
@@ -29,5 +29,6 @@ plugins.v3/
 
 ## 版本
 
-- `1.1.0` 新增微信等渠道关键词搜索与选序号转存（要求 MoviePilot `>=3.0.0`）
-- `1.0.0` 初始版本（要求 MoviePilot `>=3.0.0`）
+- `2.0.0` 移除订阅自动追更功能，更名为「TTD 搜索转存」，仅保留关键词搜索与选序号转存（要求 MoviePilot `>=3.0.0`）
+- `1.1.0` 新增微信等渠道关键词搜索与选序号转存
+- `1.0.0` 初始版本（含订阅自动追更）
